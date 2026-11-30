@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # memory-guard.sh — checks RAM pressure, kills hung node --test processes,
-# and reports containers that are outside the deployed apps' compose projects
+# reports containers that are outside the deployed apps' compose projects,
+# and reports processes of workloads that were deliberately stopped here.
 # Logs to /home/claude/.pm2/logs/memory-guard.log
 
 set -euo pipefail
@@ -18,6 +19,25 @@ EXPECTED_COMPOSE_PROJECTS="${EXPECTED_COMPOSE_PROJECTS:-hetzner-vps psalter}"
 # legitimate. portainer is the host's container-management service: it belongs
 # to neither project and is a live service.
 CONTAINER_EXCEPTIONS="${CONTAINER_EXCEPTIONS:-portainer}"
+
+# The workloads that were deliberately stopped on this host. Each is matched
+# by a distinctive argument of its own, and the match is EXACT: an argument
+# equal to the signature, not one that merely starts with it.
+#
+# Exactness matters. A prefix match fires on `ls /usr/lib/node_modules/vellum`
+# and `du -sh /usr/lib/node_modules/vellum` — the operator's own commands —
+# and a guard that reports the operator's own commands is a guard that gets
+# ignored. The signatures below are chosen to be arguments only the workload
+# itself would have:
+#
+#   /ptr-miner                  the miner binary was the workload's argv[0]
+#   --vellum-gateway            the Vellum gateway's own flag
+#   .../vellum/.../daemon/main.ts  the Vellum daemon's entry point
+#
+# A workload whose only distinctive argument is a directory path — the Vellum
+# daemon's children — is covered by the daemon's own entry point, which is
+# what the supervisor starts.
+STOPPED_WORKLOAD_SIGNATURES="${STOPPED_WORKLOAD_SIGNATURES:-/ptr-miner --vellum-gateway /usr/lib/node_modules/vellum/node_modules/@vellumai/assistant/src/daemon/main.ts}"
 
 log() {
   echo "[$(date -Iseconds)] $*" >> "$LOG_FILE"
@@ -118,43 +138,16 @@ fi
 
 # ── 4. Report processes of workloads that were stopped ──────────────────────
 # A workload this host deliberately stopped must not come back. Each one is
-# matched by the path that identifies it, so the check needs no maintained
-# list of every legitimate process on the host.
-
-# ── 4. Report processes of workloads that were stopped ──────────────────────
-# A workload this host deliberately stopped must not come back. Each one is
-# matched by the path that identifies it, so the check needs no maintained
-# list of every legitimate process on the host.
+# matched by an argument of its own, and the match is EXACT: an argument
+# equal to the signature.
+#
+# A whole-command-line match would fire on any shell command that merely
+# mentions the path — a search, a log tail, a script with the path in a
+# comment. A prefix match on an argument fires on `ls /path/to/the/workload`
+# and `du -sh /path/to/the/workload`. Both are the operator's own commands,
+# and a check that fires on those is a check that gets ignored.
 #
 # This reports, it does not kill — the same reasoning as the container check.
-
-# ── 4. Report processes of workloads that were stopped ──────────────────────
-# A workload this host deliberately stopped must not come back. Each one is
-# matched by the path that identifies it, so the check needs no maintained
-# list of every legitimate process on the host.
-#
-# The match is on an argument that *begins* with the signature, taken from
-# the process's own argument vector. Matching the whole command line would
-# fire on any shell command that merely mentions the path — a search, a log
-# tail, a script that has the path in a comment — and a check that fires on
-# the operator's own commands is a check that gets ignored.
-#
-# This reports, it does not kill — the same reasoning as the container check.
-
-# ── 4. Report processes of workloads that were stopped ──────────────────────
-# A workload this host deliberately stopped must not come back. Each one is
-# matched by the path that identifies it, so the check needs no maintained
-# list of every legitimate process on the host.
-#
-# The match is on an argument that *begins* with the signature, taken from
-# the process's own argument vector. Matching the whole command line would
-# fire on any shell command that merely mentions the path — a search, a log
-# tail, a script that has the path in a comment — and a check that fires on
-# the operator's own commands is a check that gets ignored.
-#
-# This reports, it does not kill — the same reasoning as the container check.
-STOPPED_WORKLOAD_SIGNATURES="${STOPPED_WORKLOAD_SIGNATURES:-/ptr-miner /usr/lib/node_modules/vellum}"
-
 stopped_count=0
 for sig in $STOPPED_WORKLOAD_SIGNATURES; do
   [[ -z "$sig" ]] && continue
@@ -164,13 +157,14 @@ for sig in $STOPPED_WORKLOAD_SIGNATURES; do
     [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
     # A process can exit between the glob and the read; that is not an error.
     [[ -r "$cmdline_file" ]] || continue
-    # The argument vector is NUL-separated. An argument that begins with the
-    # signature is the workload's own path.
+    # The argument vector is NUL-separated. An argument EQUAL to the
+    # signature is the workload's own.
     hit=$(tr '\0' '\n' < "$cmdline_file" 2>/dev/null \
       | while IFS= read -r arg; do
-          case "$arg" in
-            "$sig"*) printf '%s\n' "$arg"; break ;;
-          esac
+          if [[ "$arg" == "$sig" ]]; then
+            printf '%s\n' "$arg"
+            break
+          fi
         done) || hit=""
     [[ -z "$hit" ]] && continue
     stopped_count=$(( stopped_count + 1 ))
