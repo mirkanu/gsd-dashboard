@@ -24,20 +24,21 @@ CONTAINER_EXCEPTIONS="${CONTAINER_EXCEPTIONS:-portainer}"
 # by a distinctive argument of its own, and the match is EXACT: an argument
 # equal to the signature, not one that merely starts with it.
 #
-# Exactness matters. A prefix match fires on `ls /usr/lib/node_modules/vellum`
-# and `du -sh /usr/lib/node_modules/vellum` — the operator's own commands —
-# and a guard that reports the operator's own commands is a guard that gets
-# ignored. The signatures below are chosen to be arguments only the workload
-# itself would have:
+# Exactness matters. A prefix match fires on `ls <the workload's path>` and
+# `du -sh <the workload's path>` — the operator's own commands — and a guard
+# that reports the operator's own commands is a guard that gets ignored.
 #
-#   /ptr-miner                  the miner binary was the workload's argv[0]
-#   --vellum-gateway            the Vellum gateway's own flag
-#   .../vellum/.../daemon/main.ts  the Vellum daemon's entry point
+# The signatures are NOT in this file. This repository is public, and the
+# paths that identify a stopped workload on a given host are that host's
+# business. They live in a file on the host, one signature per line, and
+# this script reads them from there:
 #
-# A workload whose only distinctive argument is a directory path — the Vellum
-# daemon's children — is covered by the daemon's own entry point, which is
-# what the supervisor starts.
-STOPPED_WORKLOAD_SIGNATURES="${STOPPED_WORKLOAD_SIGNATURES:-/ptr-miner --vellum-gateway /usr/lib/node_modules/vellum/node_modules/@vellumai/assistant/src/daemon/main.ts}"
+#   STOPPED_WORKLOAD_SIGNATURES_FILE   where they are
+#                                      (default /home/claude/.gsd-guard-stopped-workloads)
+#
+# The file is optional. Without it the check has nothing to look for, and
+# says so.
+STOPPED_WORKLOAD_SIGNATURES_FILE="${STOPPED_WORKLOAD_SIGNATURES_FILE:-/home/claude/.gsd-guard-stopped-workloads}"
 
 log() {
   echo "[$(date -Iseconds)] $*" >> "$LOG_FILE"
@@ -149,6 +150,13 @@ fi
 #
 # This reports, it does not kill — the same reasoning as the container check.
 stopped_count=0
+if [[ ! -r "$STOPPED_WORKLOAD_SIGNATURES_FILE" ]]; then
+  log "INFO: No stopped-workload signatures file at ${STOPPED_WORKLOAD_SIGNATURES_FILE} — the stopped-workload check did not run."
+  STOPPED_WORKLOAD_SIGNATURES=""
+else
+  STOPPED_WORKLOAD_SIGNATURES="$(grep -v '^[[:space:]]*#' "$STOPPED_WORKLOAD_SIGNATURES_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ' ')"
+fi
+
 for sig in $STOPPED_WORKLOAD_SIGNATURES; do
   [[ -z "$sig" ]] && continue
   for cmdline_file in /proc/[0-9]*/cmdline; do
