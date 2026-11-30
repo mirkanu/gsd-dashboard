@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# memory-guard.sh — checks RAM pressure and kills hung node --test processes
+# memory-guard.sh — checks RAM pressure, kills hung node --test processes,
+# and reports containers that are outside the deployed apps' compose projects
 # Logs to /home/claude/.pm2/logs/memory-guard.log
 
 set -euo pipefail
@@ -7,6 +8,16 @@ set -euo pipefail
 LOG_FILE="/home/claude/.pm2/logs/memory-guard.log"
 THRESHOLD_MB=400
 MAX_TEST_MINUTES=10
+
+# The compose projects the deployed apps run in. A container created by one of
+# these is part of their dependency set; a container created by any other
+# project — or by no project at all — is not.
+EXPECTED_COMPOSE_PROJECTS="${EXPECTED_COMPOSE_PROJECTS:-hetzner-vps psalter}"
+
+# Containers that are known to sit outside the compose projects and are still
+# legitimate. portainer is the host's container-management service: it belongs
+# to neither project and is a live service.
+CONTAINER_EXCEPTIONS="${CONTAINER_EXCEPTIONS:-portainer}"
 
 log() {
   echo "[$(date -Iseconds)] $*" >> "$LOG_FILE"
@@ -47,4 +58,60 @@ else
       log "  Failed to kill PID $pid (owner=$owner) — escalation failed."
     fi
   done <<< "$hung_pids"
+fi
+
+# ── 3. Report containers outside the deployed apps' compose projects ─────────
+# A container's compose project is in its own label. A container that no
+# compose project created has no such label; a container from a project that is
+# not one of the deployed apps' is not part of their dependency set either.
+#
+# This reports, it does not kill. The guard runs unprivileged and escalating
+# to kill an unknown container on a production host is a worse failure mode
+# than an unknown container sitting there: a human decides.
+if ! container_list=$(docker ps --format '{{.Names}}|{{.Label "com.docker.compose.project"}}' 2>/dev/null); then
+  log "WARNING: Could not list running containers (docker ps failed). The container check did not run."
+else
+  unexpected_count=0
+  while IFS='|' read -r cname cproject; do
+    if [[ -z "$cname" ]]; then
+      continue
+    fi
+
+    is_exception=0
+    for ex in $CONTAINER_EXCEPTIONS; do
+      if [[ "$cname" == "$ex" ]]; then
+        is_exception=1
+        break
+      fi
+    done
+    if (( is_exception == 1 )); then
+      continue
+    fi
+
+    is_expected=0
+    if [[ -n "$cproject" ]]; then
+      for p in $EXPECTED_COMPOSE_PROJECTS; do
+        if [[ "$cproject" == "$p" ]]; then
+          is_expected=1
+          break
+        fi
+      done
+    fi
+    if (( is_expected == 1 )); then
+      continue
+    fi
+
+    unexpected_count=$(( unexpected_count + 1 ))
+    if [[ -z "$cproject" ]]; then
+      log "WARNING: Container '$cname' is running outside the compose projects — it has no compose project label, so it is not part of the deployed apps' dependency set."
+    else
+      log "WARNING: Container '$cname' is running outside the compose projects — its compose project is '$cproject', which is not one of the deployed apps' projects (${EXPECTED_COMPOSE_PROJECTS})."
+    fi
+  done <<< "$container_list"
+
+  if (( unexpected_count == 0 )); then
+    log "INFO: No containers outside the compose projects found."
+  else
+    log "WARNING: Found ${unexpected_count} container(s) outside the deployed apps' compose projects."
+  fi
 fi
