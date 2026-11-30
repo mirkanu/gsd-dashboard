@@ -115,3 +115,71 @@ else
     log "WARNING: Found ${unexpected_count} container(s) outside the deployed apps' compose projects."
   fi
 fi
+
+# ── 4. Report processes of workloads that were stopped ──────────────────────
+# A workload this host deliberately stopped must not come back. Each one is
+# matched by the path that identifies it, so the check needs no maintained
+# list of every legitimate process on the host.
+
+# ── 4. Report processes of workloads that were stopped ──────────────────────
+# A workload this host deliberately stopped must not come back. Each one is
+# matched by the path that identifies it, so the check needs no maintained
+# list of every legitimate process on the host.
+#
+# This reports, it does not kill — the same reasoning as the container check.
+
+# ── 4. Report processes of workloads that were stopped ──────────────────────
+# A workload this host deliberately stopped must not come back. Each one is
+# matched by the path that identifies it, so the check needs no maintained
+# list of every legitimate process on the host.
+#
+# The match is on an argument that *begins* with the signature, taken from
+# the process's own argument vector. Matching the whole command line would
+# fire on any shell command that merely mentions the path — a search, a log
+# tail, a script that has the path in a comment — and a check that fires on
+# the operator's own commands is a check that gets ignored.
+#
+# This reports, it does not kill — the same reasoning as the container check.
+
+# ── 4. Report processes of workloads that were stopped ──────────────────────
+# A workload this host deliberately stopped must not come back. Each one is
+# matched by the path that identifies it, so the check needs no maintained
+# list of every legitimate process on the host.
+#
+# The match is on an argument that *begins* with the signature, taken from
+# the process's own argument vector. Matching the whole command line would
+# fire on any shell command that merely mentions the path — a search, a log
+# tail, a script that has the path in a comment — and a check that fires on
+# the operator's own commands is a check that gets ignored.
+#
+# This reports, it does not kill — the same reasoning as the container check.
+STOPPED_WORKLOAD_SIGNATURES="${STOPPED_WORKLOAD_SIGNATURES:-/ptr-miner /usr/lib/node_modules/vellum}"
+
+stopped_count=0
+for sig in $STOPPED_WORKLOAD_SIGNATURES; do
+  [[ -z "$sig" ]] && continue
+  for cmdline_file in /proc/[0-9]*/cmdline; do
+    pid="${cmdline_file#/proc/}"
+    pid="${pid%/cmdline}"
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    # A process can exit between the glob and the read; that is not an error.
+    [[ -r "$cmdline_file" ]] || continue
+    # The argument vector is NUL-separated. An argument that begins with the
+    # signature is the workload's own path.
+    hit=$(tr '\0' '\n' < "$cmdline_file" 2>/dev/null \
+      | while IFS= read -r arg; do
+          case "$arg" in
+            "$sig"*) printf '%s\n' "$arg"; break ;;
+          esac
+        done) || hit=""
+    [[ -z "$hit" ]] && continue
+    stopped_count=$(( stopped_count + 1 ))
+    log "WARNING: A stopped workload is running again — pid $pid matches '$sig': $(tr '\0' ' ' < "$cmdline_file" | cut -c1-160)"
+  done
+done
+
+if (( stopped_count == 0 )); then
+  log "INFO: No stopped workload is running."
+else
+  log "WARNING: Found ${stopped_count} process(es) belonging to a workload that was supposed to stay stopped."
+fi
