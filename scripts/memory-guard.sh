@@ -20,25 +20,39 @@ EXPECTED_COMPOSE_PROJECTS="${EXPECTED_COMPOSE_PROJECTS:-hetzner-vps psalter}"
 # to neither project and is a live service.
 CONTAINER_EXCEPTIONS="${CONTAINER_EXCEPTIONS:-portainer}"
 
-# The workloads that were deliberately stopped on this host. Each is matched
-# by a distinctive argument of its own, and the match is EXACT: an argument
-# equal to the signature, not one that merely starts with it.
+# The workloads that were deliberately stopped on this host, described by the
+# two kinds of evidence that identify a process of theirs.
 #
-# Exactness matters. A prefix match fires on `ls <the workload's path>` and
-# `du -sh <the workload's path>` — the operator's own commands — and a guard
-# that reports the operator's own commands is a guard that gets ignored.
+# `exact` — an argument that is exactly this string: the workload's own
+# binary, or a flag only it is run with.
 #
-# The signatures are NOT in this file. This repository is public, and the
-# paths that identify a stopped workload on a given host are that host's
-# business. They live in a file on the host, one signature per line, and
-# this script reads them from there:
+# `root`  — a directory the workload's files live under. A process belongs
+#           to the workload when its FIRST argument is a file under one of
+#           these roots (the binary it runs), or when one of its arguments
+#           is a SCRIPT under one of them (the script an interpreter was
+#           told to run).
+#
+# The root rule is what covers a workload's children. A stack whose daemon
+# spawns workers has a different path in every child's argument vector, so
+# a list of exact paths would miss them the moment the package changes; a
+# root catches them all, including children that do not exist yet.
+#
+# Why those two conditions and not simply "any argument under a root": an
+# operator's own `ls <the workload's directory>` has the path as an
+# argument, and a guard that reports the operator's own commands is a guard
+# that gets ignored. The first argument is what a workload runs; a script
+# argument is what an interpreter was told to run. A plain directory
+# argument is neither.
+#
+# These are NOT in this file. This repository is public, and the paths that
+# identify a stopped workload on a given host are that host's business.
+# They live in a file on the host, and this script reads them from there:
 #
 #   STOPPED_WORKLOAD_SIGNATURES_FILE   where they are
-#                                      (default /home/claude/.gsd-guard-stopped-workloads)
 #
 # The file is optional. Without it the check has nothing to look for, and
 # says so.
-STOPPED_WORKLOAD_SIGNATURES_FILE="${STOPPED_WORKLOAD_SIGNATURES_FILE:-/home/claude/.gsd-guard-stopped-workloads}"
+STOPPED_WORKLOAD_SIGNATURES_FILE="${STOPPED_WORKLOAD_SIGNATURES_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/gsd-guard/stopped-workloads}"
 
 log() {
   echo "[$(date -Iseconds)] $*" >> "$LOG_FILE"
@@ -150,36 +164,83 @@ fi
 #
 # This reports, it does not kill — the same reasoning as the container check.
 stopped_count=0
+exact_signatures=""
+root_dirs=""
 if [[ ! -r "$STOPPED_WORKLOAD_SIGNATURES_FILE" ]]; then
   log "WARNING: No stopped-workload signatures file at ${STOPPED_WORKLOAD_SIGNATURES_FILE} — the stopped-workload check did not run."
-  STOPPED_WORKLOAD_SIGNATURES=""
   signatures_read=0
 else
-  STOPPED_WORKLOAD_SIGNATURES="$(grep -v '^[[:space:]]*#' "$STOPPED_WORKLOAD_SIGNATURES_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ' ')"
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      exact\ *) exact_signatures="${exact_signatures} ${line#exact }" ;;
+      root\ *)  root_dirs="${root_dirs} ${line#root }" ;;
+      *)        exact_signatures="${exact_signatures} ${line}" ;;
+    esac
+  done < "$STOPPED_WORKLOAD_SIGNATURES_FILE"
   signatures_read=1
 fi
 
-for sig in $STOPPED_WORKLOAD_SIGNATURES; do
-  [[ -z "$sig" ]] && continue
-  for cmdline_file in /proc/[0-9]*/cmdline; do
-    pid="${cmdline_file#/proc/}"
-    pid="${pid%/cmdline}"
-    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
-    # A process can exit between the glob and the read; that is not an error.
-    [[ -r "$cmdline_file" ]] || continue
-    # The argument vector is NUL-separated. An argument EQUAL to the
-    # signature is the workload's own.
-    hit=$(tr '\0' '\n' < "$cmdline_file" 2>/dev/null \
-      | while IFS= read -r arg; do
-          if [[ "$arg" == "$sig" ]]; then
-            printf '%s\n' "$arg"
-            break
-          fi
-        done) || hit=""
-    [[ -z "$hit" ]] && continue
-    stopped_count=$(( stopped_count + 1 ))
-    log "WARNING: A stopped workload is running again — pid $pid matches '$sig': $(tr '\0' ' ' < "$cmdline_file" | cut -c1-160)"
+# Is this argument a script? A script argument is what an interpreter was
+# told to run, and it is what identifies a workload's child process.
+is_script_arg() {
+  case "$1" in
+    *.ts|*.mjs|*.js|*.cjs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Is this argument a file under one of the workload roots?
+under_root() {
+  for root in $root_dirs; do
+    case "$1" in
+      "$root"/*) return 0 ;;
+    esac
   done
+  return 1
+}
+
+for cmdline_file in /proc/[0-9]*/cmdline; do
+  pid="${cmdline_file#/proc/}"
+  pid="${pid%/cmdline}"
+  [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+  # A process can exit between the glob and the read; that is not an error.
+  [[ -r "$cmdline_file" ]] || continue
+
+  # The argument vector is NUL-separated. The first argument is the binary
+  # the process runs; the rest are its arguments.
+  mapfile -d '' argv < "$cmdline_file" 2>/dev/null || continue
+  [[ ${#argv[@]} -eq 0 ]] && continue
+
+  reason=""
+  for sig in $exact_signatures; do
+    for arg in "${argv[@]}"; do
+      if [[ "$arg" == "$sig" ]]; then
+        reason="argument '$sig'"
+        break 2
+      fi
+    done
+  done
+
+  if [[ -z "$reason" ]]; then
+    first="${argv[0]}"
+    if under_root "$first"; then
+      reason="it runs '$first'"
+    else
+      for arg in "${argv[@]}"; do
+        if is_script_arg "$arg" && under_root "$arg"; then
+          reason="it runs the script '$arg'"
+          break
+        fi
+      done
+    fi
+  fi
+
+  [[ -z "$reason" ]] && continue
+  stopped_count=$(( stopped_count + 1 ))
+  log "WARNING: A stopped workload is running again — pid $pid, $reason: $(tr '\0' ' ' < "$cmdline_file" | cut -c1-160)"
 done
 
 if (( signatures_read == 1 )); then
