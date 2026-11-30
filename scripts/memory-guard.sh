@@ -151,10 +151,12 @@ fi
 # This reports, it does not kill — the same reasoning as the container check.
 stopped_count=0
 if [[ ! -r "$STOPPED_WORKLOAD_SIGNATURES_FILE" ]]; then
-  log "INFO: No stopped-workload signatures file at ${STOPPED_WORKLOAD_SIGNATURES_FILE} — the stopped-workload check did not run."
+  log "WARNING: No stopped-workload signatures file at ${STOPPED_WORKLOAD_SIGNATURES_FILE} — the stopped-workload check did not run."
   STOPPED_WORKLOAD_SIGNATURES=""
+  signatures_read=0
 else
   STOPPED_WORKLOAD_SIGNATURES="$(grep -v '^[[:space:]]*#' "$STOPPED_WORKLOAD_SIGNATURES_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ' ')"
+  signatures_read=1
 fi
 
 for sig in $STOPPED_WORKLOAD_SIGNATURES; do
@@ -180,8 +182,10 @@ for sig in $STOPPED_WORKLOAD_SIGNATURES; do
   done
 done
 
-if (( stopped_count == 0 )); then
-  log "INFO: No stopped workload is running."
-else
-  log "WARNING: Found ${stopped_count} process(es) belonging to a workload that was supposed to stay stopped."
+if (( signatures_read == 1 )); then
+  if (( stopped_count == 0 )); then
+    log "INFO: No stopped workload is running."
+  else
+    log "WARNING: Found ${stopped_count} process(es) belonging to a workload that was supposed to stay stopped."
+  fi
 fi
